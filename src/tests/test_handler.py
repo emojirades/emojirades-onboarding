@@ -5,6 +5,7 @@ import uuid
 from unittest.mock import patch
 
 import boto3
+import pytest
 import requests
 from botocore.exceptions import ClientError
 from moto import mock_aws
@@ -24,6 +25,7 @@ slack_config = {
     "CLIENT_ID": 123,
     "CLIENT_SECRET": "abc",
     "SCOPE": "bot",
+    "APP_TOKEN": "xapp-123",
 }
 
 environment_config = {
@@ -122,12 +124,15 @@ def make_slack_response(data):
 def build_slack_data(workspace_id="ABC123", team_name="Team ABC123"):
     return {
         "ok": True,
-        "team_id": workspace_id,
-        "team_name": team_name,
-        "access_token": f"xoxo-{workspace_id}",
-        "bot": {
-            "bot_user_id": f"B{workspace_id}",
-            "bot_access_token": f"xoxb-{workspace_id}",
+        "access_token": f"xoxb-{workspace_id}",
+        "token_type": "bot",
+        "scope": "channels:history,chat:write,groups:history,im:history,im:write,"
+        "mpim:history,reactions:write,users:read",
+        "bot_user_id": f"B{workspace_id}",
+        "app_id": "A123",
+        "team": {
+            "id": workspace_id,
+            "name": team_name,
         },
     }
 
@@ -190,10 +195,25 @@ def test_initiate():
     assert response["statusCode"] == 302
     assert (
         response["headers"]["Location"]
-        == f"https://slack.com/oauth/authorize?client_id={slack_config['CLIENT_ID']}&scope={slack_config['SCOPE']}&state={state_key}"
+        == f"https://slack.com/oauth/v2/authorize?client_id={slack_config['CLIENT_ID']}&scope={slack_config['SCOPE']}&state={state_key}"
     )
     assert response["headers"]["Referrer-Policy"] == "no-referrer"
     assert response["headers"]["Cache-Control"] == "no-store"
+
+
+@mock_aws
+def test_initiate_missing_app_token():
+    setup_environment()
+
+    secrets = boto3.client("secretsmanager")
+    secret = slack_config.copy()
+    secret.pop("APP_TOKEN")
+    secrets.put_secret_value(SecretId=secret_name, SecretString=json.dumps(secret))
+
+    import handler
+
+    with pytest.raises(RuntimeError, match="APP_TOKEN"):
+        handler.initiate(int(time.time()))
 
 
 @mock_aws
@@ -252,16 +272,7 @@ def test_onboard():
 
     code = "abc123"
 
-    slack_data = {
-        "ok": True,
-        "team_id": "ABC123",
-        "team_name": "Team ABC123",
-        "access_token": "xoxo-abab123-12345678910",
-        "bot": {
-            "bot_user_id": "B001122",
-            "bot_access_token": "xoxb-abab123-12345678910",
-        },
-    }
+    slack_data = build_slack_data()
 
     class FakeSlackResponse:
         status_code = requests.codes.ok
@@ -278,6 +289,9 @@ def test_onboard():
         # Kick off the onboard 30 seconds later (within the 60 second TTL)
         response = handler.onboard(code, state_key, epoch_seconds + 30)
 
+    patched.assert_called_once()
+    assert patched.call_args.args[0] == "https://slack.com/api/oauth.v2.access"
+
     # Validate the response
     assert not response["isBase64Encoded"]
     assert response["statusCode"] == 200
@@ -285,7 +299,7 @@ def test_onboard():
     assert response["headers"]["Cache-Control"] == "no-store"
     assert json.loads(response["body"]) == {
         "message": (
-            f"Successfully onboarded '{slack_data['team_name']}' to Emojirades, "
+            f"Successfully onboarded '{slack_data['team']['name']}' to Emojirades, "
             "please review the onboarding documentation."
         )
     }
@@ -294,26 +308,27 @@ def test_onboard():
     s3 = boto3.client("s3")
     response = s3.get_object(
         Bucket=bucket_name,
-        Key=f"workspaces/shards/{allocated_shard}/{slack_data['team_id']}.json",
+        Key=f"workspaces/shards/{allocated_shard}/{slack_data['team']['id']}.json",
     )
     body = json.load(response["Body"])
 
-    assert body["workspace_id"] == slack_data["team_id"]
+    assert body["workspace_id"] == slack_data["team"]["id"]
     assert (
         body["auth_uri"]
-        == f"s3://{bucket_name}/workspaces/directory/{slack_data['team_id']}/auth.json"
+        == f"s3://{bucket_name}/workspaces/directory/{slack_data['team']['id']}/auth.json"
     )
 
     # Validate the auth.json file was created
     response = s3.get_object(
         Bucket=bucket_name,
-        Key=f"workspaces/directory/{slack_data['team_id']}/auth.json",
+        Key=f"workspaces/directory/{slack_data['team']['id']}/auth.json",
     )
     body = json.load(response["Body"])
 
     assert body["access_token"] == slack_data["access_token"]
-    assert body["bot_user_id"] == slack_data["bot"]["bot_user_id"]
-    assert body["bot_access_token"] == slack_data["bot"]["bot_access_token"]
+    assert body["bot_user_id"] == slack_data["bot_user_id"]
+    assert body["bot_access_token"] == slack_data["access_token"]
+    assert body["app_token"] == slack_config["APP_TOKEN"]
 
     # Validate the SQS message
     sqs = boto3.client("sqs")
@@ -330,7 +345,7 @@ def test_onboard():
     message = messages[0]
 
     body = json.loads(message["Body"])
-    assert body["workspace_id"] == slack_data["team_id"]
+    assert body["workspace_id"] == slack_data["team"]["id"]
 
 
 @mock_aws

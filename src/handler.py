@@ -24,9 +24,9 @@ shard_limit = int(os.environ["SHARD_LIMIT"])
 alert_queue_url = os.environ["ALERT_QUEUE_URL"]
 
 # Optional env vars
-base_auth_url = os.environ.get("BASE_AUTH_URL", "https://slack.com/oauth/authorize")
+base_auth_url = os.environ.get("BASE_AUTH_URL", "https://slack.com/oauth/v2/authorize")
 base_access_url = os.environ.get(
-    "BASE_ACCESS_URL", "https://slack.com/api/oauth.access"
+    "BASE_ACCESS_URL", "https://slack.com/api/oauth.v2.access"
 )
 state_ttl_delta = int(os.environ.get("STATE_TTL_DELTA", "300"))
 rate_limit_attempts = int(os.environ.get("INITIATE_RATE_LIMIT", "5"))
@@ -49,10 +49,20 @@ def get_slack_config(slack_secret_name):
         secrets.get_secret_value(SecretId=slack_secret_name)["SecretString"]
     )
 
+    required_keys = {"CLIENT_ID", "CLIENT_SECRET", "SCOPE", "APP_TOKEN"}
+    missing_keys = required_keys - secret.keys()
+
+    if missing_keys:
+        raise RuntimeError(
+            "Onboarding Slack secret is missing required key(s): "
+            + ", ".join(sorted(missing_keys))
+        )
+
     return {
         "client_id": secret["CLIENT_ID"],
         "client_secret": secret["CLIENT_SECRET"],
         "scope": secret["SCOPE"],
+        "app_token": secret["APP_TOKEN"],
     }
 
 
@@ -357,25 +367,39 @@ def onboard(code, state_key, epoch_seconds):
             "Provided Slack credentials are invalid", status_code=400
         )
 
-    if "bot" not in output:
-        return build_message_response(
-            "Slack response missing the bot scope", status_code=502
-        )
-
-    workspace_id = output.get("team_id")
-    team_name = output.get("team_name")
+    team = output.get("team")
+    if isinstance(team, dict):
+        workspace_id = team.get("id")
+        team_name = team.get("name")
+    else:
+        # Backwards compatibility with the legacy oauth.access response.
+        workspace_id = output.get("team_id")
+        team_name = output.get("team_name")
 
     if not workspace_id or not team_name:
         return build_message_response("Slack response wasn't valid", status_code=502)
 
-    try:
-        auth_document = {
-            "access_token": output["access_token"],
-            "bot_user_id": output["bot"]["bot_user_id"],
-            "bot_access_token": output["bot"]["bot_access_token"],
-        }
-    except KeyError, TypeError:
-        return build_message_response("Slack response wasn't valid", status_code=502)
+    legacy_bot = output.get("bot")
+    if isinstance(legacy_bot, dict):
+        bot_user_id = legacy_bot.get("bot_user_id")
+        bot_access_token = legacy_bot.get("bot_access_token")
+    else:
+        bot_user_id = output.get("bot_user_id")
+        bot_access_token = output.get("access_token")
+
+    access_token = output.get("access_token")
+
+    if not access_token or not bot_user_id or not bot_access_token:
+        return build_message_response(
+            "Slack response missing the bot scope", status_code=502
+        )
+
+    auth_document = {
+        "access_token": access_token,
+        "bot_user_id": bot_user_id,
+        "bot_access_token": bot_access_token,
+        "app_token": slack_config["app_token"],
+    }
 
     try:
         allocated_shard, existing_markers = allocate_shard(sqs, s3, workspace_id)
