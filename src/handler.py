@@ -7,6 +7,7 @@ import time
 import uuid
 from argparse import ArgumentParser
 from collections import defaultdict
+from contextlib import suppress
 from functools import lru_cache
 
 import boto3
@@ -30,7 +31,9 @@ base_access_url = os.environ.get(
 state_ttl_delta = int(os.environ.get("STATE_TTL_DELTA", "300"))
 
 shards_dir = os.environ.get("SHARDS_DIR", "workspaces/shards")
-shards_dir_format = re.compile(rf"{re.escape(shards_dir)}\/(?P<shard>[0-9]+)\/.+")
+shards_dir_format = re.compile(rf"{re.escape(shards_dir)}/(?P<shard>[0-9]+)/.+")
+shard_queue_format = re.compile(rf"^{re.escape(queue_prefix)}(?P<shard>[0-9]+)$")
+slack_request_timeout = int(os.environ.get("SLACK_REQUEST_TIMEOUT", "10"))
 
 auth_file_key = os.environ.get(
     "AUTH_BUCKET_KEY", "workspaces/directory/{workspace_id}/auth.json"
@@ -70,6 +73,7 @@ def build_redirect_response(url):
     headers = {
         "Location": url,
         "Referrer-Policy": "no-referrer",
+        "Cache-Control": "no-store",
     }
 
     return build_response(
@@ -79,15 +83,115 @@ def build_redirect_response(url):
 
 
 def build_message_response(message, **kwargs):
-    if kwargs.get("headers"):
-        kwargs["headers"]["Content-Type"] = "application/json"
-    else:
-        kwargs["headers"] = {"Content-Type": "application/json"}
+    headers = dict(kwargs.pop("headers", {}) or {})
+    headers["Content-Type"] = "application/json"
+    headers.setdefault("Cache-Control", "no-store")
 
     return build_response(
         body=json.dumps({"message": message}),
+        headers=headers,
         **kwargs,
     )
+
+
+def consume_state(dynamo, state_key, epoch_seconds):
+    """
+    Atomically remove the state key, returning False if it is missing or expired.
+    """
+    try:
+        dynamo.delete_item(
+            TableName=state_table,
+            Key={
+                "StateKey": {"S": state_key},
+            },
+            ConditionExpression="attribute_exists(#ttl) AND #ttl >= :now",
+            ExpressionAttributeNames={"#ttl": "StateTTL"},
+            ExpressionAttributeValues={":now": {"N": str(int(epoch_seconds))}},
+            ReturnValues="NONE",
+            ReturnConsumedCapacity="NONE",
+            ReturnItemCollectionMetrics="NONE",
+        )
+    except ClientError as error:
+        if error.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return False
+
+        raise
+
+    return True
+
+
+def send_alert(sqs, message):
+    with suppress(BotoCoreError, ClientError):
+        sqs.send_message(
+            QueueUrl=alert_queue_url,
+            MessageBody=json.dumps({"message": message}),
+        )
+
+
+def list_shard_ids(sqs):
+    shard_ids = []
+    request = {"QueueNamePrefix": queue_prefix}
+
+    while True:
+        response = sqs.list_queues(**request)
+
+        for queue_url in response.get("QueueUrls", []):
+            queue_name = queue_url.rsplit("/", 1)[-1]
+            match = shard_queue_format.match(queue_name)
+
+            if match:
+                shard_ids.append(int(match.group("shard")))
+
+        next_token = response.get("NextToken")
+
+        if next_token is None:
+            break
+
+        request["NextToken"] = next_token
+
+    return sorted(shard_ids)
+
+
+def count_workspace_shards(s3, workspace_id):
+    paginator = s3.get_paginator("list_objects_v2")
+    response_iterator = paginator.paginate(
+        Bucket=config_bucket,
+        Prefix=f"{shards_dir}/",
+    )
+
+    shard_counter = defaultdict(int)
+    existing_markers = []
+    workspace_key_suffix = f"/{workspace_id}.json"
+
+    for response in response_iterator:
+        for content in response.get("Contents", []):
+            result = shards_dir_format.match(content["Key"])
+
+            if not result:
+                continue
+
+            shard = int(result.group("shard"))
+            shard_counter[shard] += 1
+
+            if content["Key"].endswith(workspace_key_suffix):
+                existing_markers.append((content["Key"], shard))
+
+    # A workspace being re-onboarded shouldn't count against shard capacity.
+    for _, shard in existing_markers:
+        shard_counter[shard] -= 1
+
+    return shard_counter, existing_markers
+
+
+def allocate_shard(sqs, s3, workspace_id):
+    shard_ids = list_shard_ids(sqs)
+    shard_counter, existing_markers = count_workspace_shards(s3, workspace_id)
+
+    for shard in shard_ids:
+        if shard_counter[shard] < shard_limit:
+            return shard, existing_markers
+
+    return None, existing_markers
 
 
 def initiate(epoch_seconds):
@@ -98,7 +202,7 @@ def initiate(epoch_seconds):
     dynamo = boto3.client("dynamodb")
 
     state_key = str(uuid.uuid4())
-    state_ttl = str(epoch_seconds + state_ttl_delta)
+    state_ttl = str(int(epoch_seconds) + state_ttl_delta)
 
     dynamo.put_item(
         TableName=state_table,
@@ -130,25 +234,16 @@ def onboard(code, state_key, epoch_seconds):
     sqs = boto3.client("sqs")
     s3 = boto3.client("s3")
 
-    # Verify that the state_key is still within the DynamoDB table
-    response = dynamo.get_item(
-        TableName=state_table,
-        Key={
-            "StateKey": {"S": state_key},
-        },
-        ReturnConsumedCapacity="NONE",
-    )
-
-    if "Item" not in response:
+    # Consume the state key atomically so callbacks can't be replayed.
+    try:
+        state_consumed = consume_state(dynamo, state_key, epoch_seconds)
+    except BotoCoreError, ClientError:
         return build_message_response(
-            "Onboarding flow has timed out, please authenticate again",
-            status_code=400,
+            "Onboarding is temporarily unavailable, please try again later",
+            status_code=503,
         )
 
-    # Verify that the item's TTL has not expired
-    ttl = float(response["Item"]["StateTTL"]["N"])
-
-    if not ttl or epoch_seconds > ttl:
+    if not state_consumed:
         return build_message_response(
             "Onboarding flow has timed out, please authenticate again",
             status_code=400,
@@ -157,89 +252,93 @@ def onboard(code, state_key, epoch_seconds):
     slack_config = get_slack_config(secret_name)
 
     # Use code to retrieve auth creds
-    response = requests.post(
-        base_access_url,
-        data={
-            "client_id": slack_config["client_id"],
-            "client_secret": slack_config["client_secret"],
-            "code": code,
-        },
-    )
-
-    # Remove our state_key to stop any replays
-    # Once the code has been used, is considered invalid
-    dynamo.delete_item(
-        TableName=state_table,
-        Key={
-            "StateKey": {"S": state_key},
-        },
-        ReturnValues="NONE",
-        ReturnConsumedCapacity="NONE",
-        ReturnItemCollectionMetrics="NONE",
-    )
+    try:
+        response = requests.post(
+            base_access_url,
+            data={
+                "client_id": slack_config["client_id"],
+                "client_secret": slack_config["client_secret"],
+                "code": code,
+            },
+            timeout=slack_request_timeout,
+        )
+    except requests.RequestException:
+        return build_message_response(
+            "Unable to contact Slack, please try again later",
+            status_code=503,
+        )
 
     if response.status_code != requests.codes.ok:
         return build_message_response(
-            "Provided Slack credentials are invalid", status_code=500
+            "Unable to verify Slack credentials, please try again later",
+            status_code=502,
         )
 
-    output = response.json()
+    try:
+        output = response.json()
+    except ValueError:
+        return build_message_response("Slack response wasn't valid", status_code=502)
 
-    if not output or not output.get("ok"):
-        return build_message_response("Slack response wasn't valid", status_code=500)
+    if not isinstance(output, dict) or not output.get("ok"):
+        return build_message_response(
+            "Provided Slack credentials are invalid", status_code=400
+        )
 
     if "bot" not in output:
         return build_message_response(
-            "Slack response missing the bot scope", status_code=500
+            "Slack response missing the bot scope", status_code=502
         )
 
-    workspace_id = output["team_id"]
-    team_name = output["team_name"]
+    workspace_id = output.get("team_id")
+    team_name = output.get("team_name")
 
-    # Allocate a shard
-    # Loop through each shard
-    paginator = s3.get_paginator("list_objects_v2")
+    if not workspace_id or not team_name:
+        return build_message_response("Slack response wasn't valid", status_code=502)
 
-    response_iterator = paginator.paginate(
-        Bucket=config_bucket,
-        Prefix=shards_dir,
-    )
+    try:
+        auth_document = {
+            "access_token": output["access_token"],
+            "bot_user_id": output["bot"]["bot_user_id"],
+            "bot_access_token": output["bot"]["bot_access_token"],
+        }
+    except KeyError, TypeError:
+        return build_message_response("Slack response wasn't valid", status_code=502)
 
-    shard_counter = defaultdict(int)
-
-    for i, response in enumerate(response_iterator):
-        if "Contents" not in response:
-            if i == 0:
-                shard_counter[0] = 0
-
-            break
-
-        for content in response["Contents"]:
-            result = re.match(shards_dir_format, content["Key"])
-
-            if not result:
-                continue
-
-            shard = result.groupdict()["shard"]
-            shard_counter[shard] += 1
-
-    for shard, load in shard_counter.items():
-        if load < shard_limit:
-            allocated_shard = shard
-            break
-    else:
-        sqs.send_message(
-            QueueUrl=alert_queue_url,
-            MessageBody=json.dumps({"message": "Shards are currently oversubscribed"}),
+    try:
+        allocated_shard, existing_markers = allocate_shard(sqs, s3, workspace_id)
+    except BotoCoreError, ClientError:
+        return build_message_response(
+            "Onboarding is temporarily unavailable, please try again later",
+            status_code=503,
         )
+
+    if allocated_shard is None:
+        send_alert(sqs, "Shards are currently oversubscribed")
 
         return build_message_response(
-            "Emojirades is currently oversubscribed, please try again later, sorry!"
+            "Emojirades is currently oversubscribed, please try again later, sorry!",
+            status_code=503,
         )
 
     workspace_auth_file_key = auth_file_key.format(workspace_id=workspace_id)
+    workspace_key = f"{shards_dir}/{allocated_shard}/{workspace_id}.json"
 
-    # Allocate this workspace to the shard
+    # Persist auth tokens before registering the workspace so the workspace
+    # marker never points at a missing auth document.
+    try:
+        s3.put_object(
+            Body=json.dumps(auth_document),
+            Bucket=config_bucket,
+            ContentType="application/json",
+            Key=workspace_auth_file_key,
+        )
+    except BotoCoreError, ClientError:
+        return build_message_response(
+            "Please contact support letting them know "
+            f"'{team_name}' failed to write auth.",
+            status_code=500,
+        )
+
     workspace_config = {
         "workspace_id": workspace_id,
         "auth_uri": f"s3://{config_bucket}/{workspace_auth_file_key}",
@@ -250,46 +349,58 @@ def onboard(code, state_key, epoch_seconds):
             Body=json.dumps(workspace_config),
             Bucket=config_bucket,
             ContentType="application/json",
-            Key=f"{shards_dir}/{allocated_shard}/{workspace_id}.json",
+            Key=workspace_key,
         )
     except BotoCoreError, ClientError:
+        # Don't leave an orphaned auth document for a brand new workspace.
+        if not existing_markers:
+            with suppress(BotoCoreError, ClientError):
+                s3.delete_object(Bucket=config_bucket, Key=workspace_auth_file_key)
+
         return build_message_response(
             "Please contact support letting them know "
-            f"'{team_name}' failed to write workspace."
+            f"'{team_name}' failed to write workspace.",
+            status_code=500,
         )
 
-    # Persist auth tokens to S3
-    auth_document = {
-        "access_token": output["access_token"],
-        "bot_user_id": output["bot"]["bot_user_id"],
-        "bot_access_token": output["bot"]["bot_access_token"],
-    }
+    # Remove markers left over from a previous shard allocation.
+    stale_keys = [key for key, _ in existing_markers if key != workspace_key]
 
-    try:
-        s3.put_object(
-            Body=json.dumps(auth_document),
-            Bucket=config_bucket,
-            ContentType="application/json",
-            Key=auth_file_key.format(workspace_id=workspace_id),
-        )
-    except BotoCoreError, ClientError:
-        return build_message_response(
-            "Please contact support letting them know "
-            f"'{team_name}' failed to write auth."
-        )
+    if stale_keys:
+        try:
+            delete_result = s3.delete_objects(
+                Bucket=config_bucket,
+                Delete={
+                    "Objects": [{"Key": key} for key in stale_keys],
+                    "Quiet": True,
+                },
+            )
+        except BotoCoreError, ClientError:
+            return build_message_response(
+                "Please contact support letting them know "
+                f"'{team_name}' failed to update workspace.",
+                status_code=500,
+            )
+
+        if delete_result.get("Errors"):
+            return build_message_response(
+                "Please contact support letting them know "
+                f"'{team_name}' failed to update workspace.",
+                status_code=500,
+            )
 
     # Submit SQS event for game bot(s) to reconfigure
-    response = sqs.get_queue_url(QueueName=f"{queue_prefix}{allocated_shard}")
-
     try:
+        queue = sqs.get_queue_url(QueueName=f"{queue_prefix}{allocated_shard}")
         sqs.send_message(
-            QueueUrl=response["QueueUrl"],
+            QueueUrl=queue["QueueUrl"],
             MessageBody=json.dumps({"workspace_id": workspace_id}),
         )
     except BotoCoreError, ClientError:
         return build_message_response(
             "Please contact support letting them know "
-            f"'{team_name}' failed to reconfigure."
+            f"'{team_name}' failed to reconfigure.",
+            status_code=500,
         )
 
     # Let the user know they're good to go
@@ -309,13 +420,17 @@ def lambda_handler(event, context):
         parameters = event.get("queryStringParameters")
 
         if not parameters:
-            return build_message_response("Missing code or state parameters")
+            return build_message_response(
+                "Missing code or state parameters", status_code=400
+            )
 
         code = parameters.get("code")
         state = parameters.get("state")
 
-        if code is None or state is None:
-            return build_message_response("Missing code or state parameters")
+        if not code or not state:
+            return build_message_response(
+                "Missing code or state parameters", status_code=400
+            )
 
         return onboard(code, state, epoch_seconds)
     else:

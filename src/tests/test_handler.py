@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import boto3
 import requests
+from botocore.exceptions import ClientError
 from moto import mock_aws
 
 environment = "dev"
@@ -38,7 +39,7 @@ environment_config = {
 
 
 @mock_aws
-def setup_environment(state_key=None, state_ttl=None):
+def setup_environment(state_key=None, state_ttl=None, shards=shard_count):
     os.environ.update(environment_config)
 
     dynamo = boto3.client("dynamodb")
@@ -75,7 +76,7 @@ def setup_environment(state_key=None, state_ttl=None):
             TableName=state_table,
             Item={
                 "StateKey": {"S": state_key},
-                "StateTTL": {"N": state_ttl},
+                "StateTTL": {"N": str(state_ttl)},
             },
         )
 
@@ -89,10 +90,78 @@ def setup_environment(state_key=None, state_ttl=None):
 
     sqs = boto3.client("sqs")
 
-    for shard_id in range(shard_count):
+    for shard_id in range(shards):
         sqs.create_queue(QueueName=f"{queue_prefix}{shard_id}")
 
     sqs.create_queue(QueueName=alert_queue)
+
+
+def put_state(state_key, state_ttl):
+    boto3.client("dynamodb").put_item(
+        TableName=state_table,
+        Item={
+            "StateKey": {"S": state_key},
+            "StateTTL": {"N": str(state_ttl)},
+        },
+    )
+
+
+def make_slack_response(data):
+    class FakeSlackResponse:
+        status_code = requests.codes.ok
+
+        @staticmethod
+        def json():
+            return data
+
+    return FakeSlackResponse()
+
+
+def build_slack_data(workspace_id="ABC123", team_name="Team ABC123"):
+    return {
+        "ok": True,
+        "team_id": workspace_id,
+        "team_name": team_name,
+        "access_token": f"xoxo-{workspace_id}",
+        "bot": {
+            "bot_user_id": f"B{workspace_id}",
+            "bot_access_token": f"xoxb-{workspace_id}",
+        },
+    }
+
+
+def list_keys(s3, prefix=""):
+    response = s3.list_objects_v2(Bucket=bucket_name, Prefix=prefix)
+    return [item["Key"] for item in response.get("Contents", [])]
+
+
+def list_shard_keys(s3):
+    return list_keys(s3, prefix="workspaces/shards/")
+
+
+def fail_s3_put_on(monkeypatch, key_prefix):
+    real_client = boto3.client
+
+    def fake_client(service_name, *args, **kwargs):
+        client = real_client(service_name, *args, **kwargs)
+
+        if service_name == "s3":
+            original_put_object = client.put_object
+
+            def put_object(**kwargs):
+                if kwargs["Key"].startswith(key_prefix):
+                    raise ClientError(
+                        {"Error": {"Code": "InternalError", "Message": "boom"}},
+                        "PutObject",
+                    )
+
+                return original_put_object(**kwargs)
+
+            client.put_object = put_object
+
+        return client
+
+    monkeypatch.setattr("handler.boto3.client", fake_client)
 
 
 @mock_aws
@@ -122,6 +191,7 @@ def test_initiate():
         == f"https://slack.com/oauth/authorize?client_id={slack_config['CLIENT_ID']}&scope={slack_config['SCOPE']}&state={state_key}"
     )
     assert response["headers"]["Referrer-Policy"] == "no-referrer"
+    assert response["headers"]["Cache-Control"] == "no-store"
 
 
 @mock_aws
@@ -166,6 +236,7 @@ def test_onboard():
     assert not response["isBase64Encoded"]
     assert response["statusCode"] == 200
     assert response["headers"]["Content-Type"] == "application/json"
+    assert response["headers"]["Cache-Control"] == "no-store"
     assert json.loads(response["body"]) == {
         "message": (
             f"Successfully onboarded '{slack_data['team_name']}' to Emojirades, "
@@ -226,5 +297,220 @@ def test_cli_handler(monkeypatch, capsys):
 
     response = handler.cli_handler()
 
-    assert response["statusCode"] == 200
+    assert response["statusCode"] == 400
     assert json.loads(capsys.readouterr().out) == response
+
+
+@mock_aws
+def test_onboard_expired_state():
+    epoch_seconds = int(time.time())
+    state_key = str(uuid.uuid4())
+
+    setup_environment(state_key=state_key, state_ttl=epoch_seconds - 1)
+
+    import handler
+
+    with patch("handler.requests.post") as patched:
+        response = handler.onboard("abc123", state_key, epoch_seconds)
+
+    assert response["statusCode"] == 400
+    patched.assert_not_called()
+
+
+@mock_aws
+def test_onboard_replay():
+    epoch_seconds = int(time.time())
+    state_key = str(uuid.uuid4())
+
+    setup_environment(state_key=state_key, state_ttl=epoch_seconds + 60)
+
+    import handler
+
+    slack_data = build_slack_data()
+
+    with patch(
+        "handler.requests.post", return_value=make_slack_response(slack_data)
+    ) as patched:
+        first = handler.onboard("abc123", state_key, epoch_seconds)
+        second = handler.onboard("abc123", state_key, epoch_seconds)
+
+    assert first["statusCode"] == 200
+    assert second["statusCode"] == 400
+    assert patched.call_count == 1
+
+    items = boto3.client("dynamodb").scan(TableName=state_table).get("Items", [])
+    assert items == []
+
+
+@mock_aws
+def test_onboard_allocates_empty_shard(monkeypatch):
+    epoch_seconds = int(time.time())
+    state_key = str(uuid.uuid4())
+
+    setup_environment(state_key=state_key, state_ttl=epoch_seconds + 60, shards=2)
+
+    import handler
+
+    monkeypatch.setattr(handler, "shard_limit", 1)
+
+    s3 = boto3.client("s3")
+    s3.put_object(
+        Bucket=bucket_name,
+        Key="workspaces/shards/0/existing.json",
+        Body=json.dumps({"workspace_id": "existing"}),
+    )
+
+    slack_data = build_slack_data(workspace_id="NEW123", team_name="New Team")
+
+    with patch("handler.requests.post", return_value=make_slack_response(slack_data)):
+        response = handler.onboard("abc123", state_key, epoch_seconds)
+
+    assert response["statusCode"] == 200
+
+    keys = list_shard_keys(s3)
+    assert "workspaces/shards/0/NEW123.json" not in keys
+    assert "workspaces/shards/1/NEW123.json" in keys
+
+
+@mock_aws
+def test_onboard_reonboard_removes_stale_shard():
+    epoch_seconds = int(time.time())
+    state_key = str(uuid.uuid4())
+
+    setup_environment(state_key=state_key, state_ttl=epoch_seconds + 60, shards=2)
+
+    import handler
+
+    slack_data = build_slack_data(workspace_id="REON123", team_name="Reon Team")
+
+    with patch("handler.requests.post", return_value=make_slack_response(slack_data)):
+        first = handler.onboard("code1", state_key, epoch_seconds)
+
+    assert first["statusCode"] == 200
+
+    s3 = boto3.client("s3")
+    s3.put_object(
+        Bucket=bucket_name,
+        Key="workspaces/shards/1/REON123.json",
+        Body=json.dumps({"workspace_id": "REON123"}),
+    )
+
+    state_key_2 = str(uuid.uuid4())
+    put_state(state_key_2, epoch_seconds + 60)
+
+    with patch("handler.requests.post", return_value=make_slack_response(slack_data)):
+        second = handler.onboard("code2", state_key_2, epoch_seconds)
+
+    assert second["statusCode"] == 200
+
+    keys = list_shard_keys(s3)
+    assert keys.count("workspaces/shards/0/REON123.json") == 1
+    assert "workspaces/shards/1/REON123.json" not in keys
+
+
+@mock_aws
+def test_onboard_slack_timeout():
+    epoch_seconds = int(time.time())
+    state_key = str(uuid.uuid4())
+
+    setup_environment(state_key=state_key, state_ttl=epoch_seconds + 60)
+
+    import handler
+
+    with patch("handler.requests.post", side_effect=requests.Timeout):
+        response = handler.onboard("abc123", state_key, epoch_seconds)
+
+    assert response["statusCode"] == 503
+    assert response["headers"]["Cache-Control"] == "no-store"
+
+
+@mock_aws
+def test_onboard_auth_write_failure(monkeypatch):
+    epoch_seconds = int(time.time())
+    state_key = str(uuid.uuid4())
+
+    setup_environment(state_key=state_key, state_ttl=epoch_seconds + 60)
+
+    import handler
+
+    fail_s3_put_on(monkeypatch, "workspaces/directory/")
+
+    with patch(
+        "handler.requests.post", return_value=make_slack_response(build_slack_data())
+    ):
+        response = handler.onboard("abc123", state_key, epoch_seconds)
+
+    assert response["statusCode"] == 500
+    assert "failed to write auth" in json.loads(response["body"])["message"]
+
+    s3 = boto3.client("s3")
+    assert list_keys(s3) == []
+
+
+@mock_aws
+def test_onboard_workspace_write_failure_cleans_auth(monkeypatch):
+    epoch_seconds = int(time.time())
+    state_key = str(uuid.uuid4())
+
+    setup_environment(state_key=state_key, state_ttl=epoch_seconds + 60)
+
+    import handler
+
+    fail_s3_put_on(monkeypatch, "workspaces/shards/")
+
+    with patch(
+        "handler.requests.post", return_value=make_slack_response(build_slack_data())
+    ):
+        response = handler.onboard("abc123", state_key, epoch_seconds)
+
+    assert response["statusCode"] == 500
+    assert "failed to write workspace" in json.loads(response["body"])["message"]
+
+    s3 = boto3.client("s3")
+    assert list_keys(s3) == []
+
+
+@mock_aws
+def test_onboard_oversubscribed(monkeypatch):
+    epoch_seconds = int(time.time())
+    state_key = str(uuid.uuid4())
+
+    setup_environment(state_key=state_key, state_ttl=epoch_seconds + 60)
+
+    import handler
+
+    monkeypatch.setattr(handler, "shard_limit", 0)
+
+    with patch(
+        "handler.requests.post", return_value=make_slack_response(build_slack_data())
+    ):
+        response = handler.onboard("abc123", state_key, epoch_seconds)
+
+    assert response["statusCode"] == 503
+
+    sqs = boto3.client("sqs")
+    alert_url = sqs.get_queue_url(QueueName=alert_queue)["QueueUrl"]
+    messages = sqs.receive_message(QueueUrl=alert_url, MaxNumberOfMessages=1).get(
+        "Messages", []
+    )
+
+    assert len(messages) == 1
+    assert json.loads(messages[0]["Body"]) == {
+        "message": "Shards are currently oversubscribed"
+    }
+
+
+@mock_aws
+def test_lambda_handler_missing_params():
+    setup_environment()
+
+    import handler
+
+    event = {"requestContext": {"http": {"path": "/onboard"}, "timeEpoch": 0}}
+
+    response = handler.lambda_handler(event, {})
+    assert response["statusCode"] == 400
+
+    event["queryStringParameters"] = {"code": "abc123"}
+    response = handler.lambda_handler(event, {})
+    assert response["statusCode"] == 400
