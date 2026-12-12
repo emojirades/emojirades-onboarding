@@ -21,14 +21,13 @@ jobs:
       - id: black
         run: black --check .
 
-    outputs:
-      conclusion: ${{ steps.black.conclusion }}
+      - id: ruff
+        run: ruff check .
 
   pytest:
     runs-on: ubuntu-26.04
 
     needs: linter
-    if: ${{ needs.linter.outputs.conclusion == 'success' }}
 
     strategy:
       matrix:

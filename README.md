@@ -4,13 +4,24 @@ Emojirades Slack Bot onboarding service, manages the OAuth flow with Slack to ob
 ## Usage
 Works over CLI or through AWS Lambda
 
-
 ```bash
-# Running over CLI
+# Install for local development
+pip install -r requirements-dev.txt
+pip install -e .
 
-# Runnings tests
-cd src; pytest
+# Running over CLI (with the required environment variables exported)
+emojirades-onboarding --path /initiate
+emojirades-onboarding --path /onboard --query-params '{"code": "...", "state": "..."}'
+
+# Running tests
+pytest
+
+# Running linters
+black --check .
+ruff check .
 ```
+
+Install the git hooks with `pre-commit install` to run the linters automatically.
 
 ## Building Lambda
 ```bash

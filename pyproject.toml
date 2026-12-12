@@ -1,0 +1,15 @@
+[tool.black]
+line-length = 88
+target-version = ["py315"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py315"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "PIE", "SIM", "BLE", "W"]
+
+[tool.pytest.ini_options]
+testpaths = ["src/tests"]
+pythonpath = ["src"]

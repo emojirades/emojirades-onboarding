@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 
+import json
+import os
+import re
+import time
+import uuid
+from argparse import ArgumentParser
 from collections import defaultdict
 from functools import lru_cache
 
-import requests
-import datetime
 import boto3
-import json
-import time
-import uuid
-import os
-import re
+import requests
+from botocore.exceptions import BotoCoreError, ClientError
 
 # Required env vars
 environment = os.environ["ENVIRONMENT"]
@@ -36,7 +37,7 @@ auth_file_key = os.environ.get(
 )
 
 
-@lru_cache()
+@lru_cache
 def get_slack_config(slack_secret_name):
     secrets = boto3.client("secretsmanager")
     secret = json.loads(
@@ -251,9 +252,10 @@ def onboard(code, state_key, epoch_seconds):
             ContentType="application/json",
             Key=f"{shards_dir}/{allocated_shard}/{workspace_id}.json",
         )
-    except Exception:
+    except BotoCoreError, ClientError:
         return build_message_response(
-            f"Please contact support letting them know '{team_name}' failued to write workspace."
+            "Please contact support letting them know "
+            f"'{team_name}' failed to write workspace."
         )
 
     # Persist auth tokens to S3
@@ -270,9 +272,10 @@ def onboard(code, state_key, epoch_seconds):
             ContentType="application/json",
             Key=auth_file_key.format(workspace_id=workspace_id),
         )
-    except Exception:
+    except BotoCoreError, ClientError:
         return build_message_response(
-            f"Please contact support letting them know '{team_name}' failed to write auth."
+            "Please contact support letting them know "
+            f"'{team_name}' failed to write auth."
         )
 
     # Submit SQS event for game bot(s) to reconfigure
@@ -283,14 +286,16 @@ def onboard(code, state_key, epoch_seconds):
             QueueUrl=response["QueueUrl"],
             MessageBody=json.dumps({"workspace_id": workspace_id}),
         )
-    except Exception:
+    except BotoCoreError, ClientError:
         return build_message_response(
-            f"Please contact support letting them know '{team_name}' failed to reconfigure."
+            "Please contact support letting them know "
+            f"'{team_name}' failed to reconfigure."
         )
 
     # Let the user know they're good to go
     return build_message_response(
-        f"Successfully onboarded '{team_name}' to Emojirades, please review the onboarding documentation."
+        f"Successfully onboarded '{team_name}' to Emojirades, "
+        "please review the onboarding documentation."
     )
 
 
@@ -323,17 +328,22 @@ def cli_handler():
         "-p",
         "--path",
         choices=("/initiate", "/onboard"),
+        required=True,
         help="URL Path that would have been called",
     )
     parser.add_argument(
-        "-t", "--epoch-milliseconds", type=int, help="Timestamp in epoch milliseconds"
+        "-t",
+        "--epoch-milliseconds",
+        type=int,
+        default=int(time.time() * 1000),
+        help="Timestamp in epoch milliseconds",
     )
     parser.add_argument(
         "-q",
         "--query-params",
         help="JSON dict of query string params to pass into the /onboard path",
     )
-    args = parser.parse_arguments()
+    args = parser.parse_args()
 
     event = {
         "requestContext": {
@@ -347,8 +357,14 @@ def cli_handler():
     if args.query_params:
         event["queryStringParameters"] = json.loads(args.query_params)
 
-    return lambda_handler(event, {})
+    response = lambda_handler(event, {})
+    print(json.dumps(response))
+    return response
+
+
+def main():
+    cli_handler()
 
 
 if __name__ == "__main__":
-    cli_handler()
+    main()

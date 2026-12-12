@@ -1,13 +1,12 @@
-import os
 import json
+import os
 import time
 import uuid
+from unittest.mock import patch
+
 import boto3
 import requests
-
 from moto import mock_aws
-
-from unittest.mock import patch
 
 environment = "dev"
 region = "ap-southeast-2"
@@ -90,7 +89,7 @@ def setup_environment(state_key=None, state_ttl=None):
 
     sqs = boto3.client("sqs")
 
-    for shard_id in range(0, shard_count):
+    for shard_id in range(shard_count):
         sqs.create_queue(QueueName=f"{queue_prefix}{shard_id}")
 
     sqs.create_queue(QueueName=alert_queue)
@@ -167,10 +166,12 @@ def test_onboard():
     assert not response["isBase64Encoded"]
     assert response["statusCode"] == 200
     assert response["headers"]["Content-Type"] == "application/json"
-    assert (
-        response["body"]
-        == f'{{"message": "Successfully onboarded \'{slack_data["team_name"]}\' to Emojirades, please review the onboarding documentation."}}'
-    )
+    assert json.loads(response["body"]) == {
+        "message": (
+            f"Successfully onboarded '{slack_data['team_name']}' to Emojirades, "
+            "please review the onboarding documentation."
+        )
+    }
 
     # Validate team was allocated to the correct shard
     s3 = boto3.client("s3")
@@ -213,3 +214,17 @@ def test_onboard():
 
     body = json.loads(message["Body"])
     assert body["workspace_id"] == slack_data["team_id"]
+
+
+@mock_aws
+def test_cli_handler(monkeypatch, capsys):
+    setup_environment()
+
+    import handler
+
+    monkeypatch.setattr("sys.argv", ["emojirades-onboarding", "--path", "/onboard"])
+
+    response = handler.cli_handler()
+
+    assert response["statusCode"] == 200
+    assert json.loads(capsys.readouterr().out) == response
