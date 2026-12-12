@@ -9,6 +9,7 @@ import uuid
 from argparse import ArgumentParser
 from collections import defaultdict
 from contextlib import suppress
+from urllib.parse import urlencode
 
 import boto3
 import requests
@@ -41,6 +42,8 @@ slack_request_timeout = int(os.environ.get("SLACK_REQUEST_TIMEOUT", "10"))
 auth_file_key = os.environ.get(
     "AUTH_BUCKET_KEY", "workspaces/directory/{workspace_id}/auth.json"
 )
+
+success_url = os.environ.get("SUCCESS_URL") or "https://emojirades.io/success.html"
 
 
 def get_slack_config(slack_secret_name):
@@ -501,9 +504,10 @@ def onboard(code, state_key, epoch_seconds):
         )
 
     # Let the user know they're good to go
-    return build_message_response(
-        f"Successfully onboarded '{team_name}' to Emojirades, "
-        "please review the onboarding documentation."
+    separator = "&" if "?" in success_url else "?"
+
+    return build_redirect_response(
+        f"{success_url}{separator}{urlencode({'team': team_name})}"
     )
 
 

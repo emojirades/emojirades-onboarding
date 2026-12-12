@@ -43,6 +43,9 @@ The service uses Slack's OAuth v2 flow:
 - `/onboard` validates and consumes the state, exchanges the `code` at
   `https://slack.com/api/oauth.v2.access`, writes the workspace auth document to S3,
   allocates a shard, and sends an SQS message so the bot reconfigures.
+- On success, `/onboard` redirects to `https://emojirades.io/success.html` with the
+  workspace name, where the website shows a confirmation and the next steps in
+  Slack. Set `SUCCESS_URL` to override the redirect target.
 
 The Slack app secret in Secrets Manager must contain:
 

@@ -292,17 +292,15 @@ def test_onboard():
     patched.assert_called_once()
     assert patched.call_args.args[0] == "https://slack.com/api/oauth.v2.access"
 
-    # Validate the response
+    # Validate the response redirects to the website success page
     assert not response["isBase64Encoded"]
-    assert response["statusCode"] == 200
-    assert response["headers"]["Content-Type"] == "application/json"
+    assert response["statusCode"] == 302
+    assert (
+        response["headers"]["Location"]
+        == "https://emojirades.io/success.html?team=Team+ABC123"
+    )
+    assert response["headers"]["Referrer-Policy"] == "no-referrer"
     assert response["headers"]["Cache-Control"] == "no-store"
-    assert json.loads(response["body"]) == {
-        "message": (
-            f"Successfully onboarded '{slack_data['team']['name']}' to Emojirades, "
-            "please review the onboarding documentation."
-        )
-    }
 
     # Validate team was allocated to the correct shard
     s3 = boto3.client("s3")
@@ -395,7 +393,7 @@ def test_onboard_replay():
         first = handler.onboard("abc123", state_key, epoch_seconds)
         second = handler.onboard("abc123", state_key, epoch_seconds)
 
-    assert first["statusCode"] == 200
+    assert first["statusCode"] == 302
     assert second["statusCode"] == 400
     assert patched.call_count == 1
 
@@ -426,7 +424,7 @@ def test_onboard_allocates_empty_shard(monkeypatch):
     with patch("handler.requests.post", return_value=make_slack_response(slack_data)):
         response = handler.onboard("abc123", state_key, epoch_seconds)
 
-    assert response["statusCode"] == 200
+    assert response["statusCode"] == 302
 
     keys = list_shard_keys(s3)
     assert "workspaces/shards/0/NEW123.json" not in keys
@@ -447,7 +445,7 @@ def test_onboard_reonboard_removes_stale_shard():
     with patch("handler.requests.post", return_value=make_slack_response(slack_data)):
         first = handler.onboard("code1", state_key, epoch_seconds)
 
-    assert first["statusCode"] == 200
+    assert first["statusCode"] == 302
 
     s3 = boto3.client("s3")
     s3.put_object(
@@ -462,7 +460,7 @@ def test_onboard_reonboard_removes_stale_shard():
     with patch("handler.requests.post", return_value=make_slack_response(slack_data)):
         second = handler.onboard("code2", state_key_2, epoch_seconds)
 
-    assert second["statusCode"] == 200
+    assert second["statusCode"] == 302
 
     keys = list_shard_keys(s3)
     assert keys.count("workspaces/shards/0/REON123.json") == 1
