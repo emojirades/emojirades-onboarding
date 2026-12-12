@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import hashlib
 import json
 import os
 import re
@@ -8,7 +9,6 @@ import uuid
 from argparse import ArgumentParser
 from collections import defaultdict
 from contextlib import suppress
-from functools import lru_cache
 
 import boto3
 import requests
@@ -29,6 +29,9 @@ base_access_url = os.environ.get(
     "BASE_ACCESS_URL", "https://slack.com/api/oauth.access"
 )
 state_ttl_delta = int(os.environ.get("STATE_TTL_DELTA", "300"))
+rate_limit_attempts = int(os.environ.get("INITIATE_RATE_LIMIT", "5"))
+rate_limit_window = int(os.environ.get("INITIATE_RATE_WINDOW", "3600"))
+rate_limit_ttl_grace = 60
 
 shards_dir = os.environ.get("SHARDS_DIR", "workspaces/shards")
 shards_dir_format = re.compile(rf"{re.escape(shards_dir)}/(?P<shard>[0-9]+)/.+")
@@ -40,7 +43,6 @@ auth_file_key = os.environ.get(
 )
 
 
-@lru_cache
 def get_slack_config(slack_secret_name):
     secrets = boto3.client("secretsmanager")
     secret = json.loads(
@@ -69,16 +71,19 @@ def build_response(status_code=200, headers=None, body=None):
     return response
 
 
-def build_redirect_response(url):
-    headers = {
+def build_redirect_response(url, headers=None):
+    response_headers = {
         "Location": url,
         "Referrer-Policy": "no-referrer",
         "Cache-Control": "no-store",
     }
 
+    if headers:
+        response_headers.update(headers)
+
     return build_response(
         status_code=302,
-        headers=headers,
+        headers=response_headers,
     )
 
 
@@ -118,6 +123,46 @@ def consume_state(dynamo, state_key, epoch_seconds):
         raise
 
     return True
+
+
+def consume_rate_limit(dynamo, source_ip, epoch_seconds):
+    """
+    Atomically count an /initiate attempt for the client IP.
+
+    Returns (remaining, retry_after). retry_after is None when allowed.
+    """
+    if not source_ip:
+        return None, None
+
+    now = int(epoch_seconds)
+    window_start = now // rate_limit_window * rate_limit_window
+    window_end = window_start + rate_limit_window
+    ip_hash = hashlib.sha256(source_ip.encode("utf-8")).hexdigest()
+    rate_key = f"rate#{ip_hash}#{window_start}"
+
+    try:
+        response = dynamo.update_item(
+            TableName=state_table,
+            Key={"StateKey": {"S": rate_key}},
+            UpdateExpression="ADD Attempts :one SET StateTTL = :ttl",
+            ConditionExpression="attribute_not_exists(Attempts) OR Attempts < :limit",
+            ExpressionAttributeValues={
+                ":one": {"N": "1"},
+                ":limit": {"N": str(rate_limit_attempts)},
+                ":ttl": {"N": str(window_end + rate_limit_ttl_grace)},
+            },
+            ReturnValues="UPDATED_NEW",
+            ReturnConsumedCapacity="NONE",
+        )
+    except ClientError as error:
+        if error.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return 0, max(1, window_end - now)
+
+        raise
+
+    attempts = int(response["Attributes"]["Attempts"]["N"])
+
+    return max(0, rate_limit_attempts - attempts), None
 
 
 def send_alert(sqs, message):
@@ -194,12 +239,31 @@ def allocate_shard(sqs, s3, workspace_id):
     return None, existing_markers
 
 
-def initiate(epoch_seconds):
+def initiate(epoch_seconds, source_ip=None):
     """
     Creates a redirect response including a persisted state key.
     The state key is used to validate the callback is from us and not someone else.
     """
     dynamo = boto3.client("dynamodb")
+
+    try:
+        remaining, retry_after = consume_rate_limit(dynamo, source_ip, epoch_seconds)
+    except BotoCoreError, ClientError:
+        return build_message_response(
+            "Onboarding is temporarily unavailable, please try again later",
+            status_code=503,
+        )
+
+    if retry_after is not None:
+        return build_message_response(
+            "Too many onboarding attempts, please try again later",
+            status_code=429,
+            headers={
+                "Retry-After": str(retry_after),
+                "X-RateLimit-Limit": str(rate_limit_attempts),
+                "X-RateLimit-Remaining": "0",
+            },
+        )
 
     state_key = str(uuid.uuid4())
     state_ttl = str(int(epoch_seconds) + state_ttl_delta)
@@ -217,12 +281,21 @@ def initiate(epoch_seconds):
 
     slack_config = get_slack_config(secret_name)
 
+    response_headers = None
+
+    if remaining is not None:
+        response_headers = {
+            "X-RateLimit-Limit": str(rate_limit_attempts),
+            "X-RateLimit-Remaining": str(remaining),
+        }
+
     return build_redirect_response(
         "{base_auth_url}?client_id={client_id}&scope={scope}&state={state_key}".format(
             base_auth_url=base_auth_url,
             state_key=state_key,
             **slack_config,
-        )
+        ),
+        headers=response_headers,
     )
 
 
@@ -411,11 +484,12 @@ def onboard(code, state_key, epoch_seconds):
 
 
 def lambda_handler(event, context):
-    path = event["requestContext"]["http"]["path"]
+    http = event["requestContext"]["http"]
+    path = http["path"]
     epoch_seconds = event["requestContext"]["timeEpoch"] / 1000
 
     if path == "/initiate":
-        return initiate(epoch_seconds=epoch_seconds)
+        return initiate(epoch_seconds=epoch_seconds, source_ip=http.get("sourceIp"))
     elif path == "/onboard":
         parameters = event.get("queryStringParameters")
 
@@ -458,12 +532,18 @@ def cli_handler():
         "--query-params",
         help="JSON dict of query string params to pass into the /onboard path",
     )
+    parser.add_argument(
+        "--source-ip",
+        default="127.0.0.1",
+        help="Source IP to use for /initiate rate limiting",
+    )
     args = parser.parse_args()
 
     event = {
         "requestContext": {
             "http": {
                 "path": args.path,
+                "sourceIp": args.source_ip,
             },
             "timeEpoch": args.epoch_milliseconds,
         },

@@ -34,6 +34,8 @@ environment_config = {
     "QUEUE_PREFIX": queue_prefix,
     "SHARD_LIMIT": "5",
     "ALERT_QUEUE_URL": f"https://sqs.{region}.amazonaws.com/{account_id}/{alert_queue}",
+    "INITIATE_RATE_LIMIT": "5",
+    "INITIATE_RATE_WINDOW": "3600",
     "AWS_DEFAULT_REGION": region,
 }
 
@@ -192,6 +194,50 @@ def test_initiate():
     )
     assert response["headers"]["Referrer-Policy"] == "no-referrer"
     assert response["headers"]["Cache-Control"] == "no-store"
+
+
+@mock_aws
+def test_initiate_rate_limit():
+    setup_environment()
+
+    import handler
+
+    epoch_seconds = (int(time.time()) // 3600) * 3600 + 60
+    source_ip = "203.0.113.10"
+    event = {
+        "requestContext": {
+            "http": {"path": "/initiate", "sourceIp": source_ip},
+            "timeEpoch": epoch_seconds * 1000,
+        },
+    }
+
+    for attempt in range(1, 6):
+        response = handler.lambda_handler(event, {})
+        assert response["statusCode"] == 302
+        assert response["headers"]["X-RateLimit-Limit"] == "5"
+        assert response["headers"]["X-RateLimit-Remaining"] == str(5 - attempt)
+
+    blocked = handler.lambda_handler(event, {})
+
+    assert blocked["statusCode"] == 429
+    assert blocked["headers"]["Retry-After"] == "3540"
+    assert blocked["headers"]["X-RateLimit-Limit"] == "5"
+    assert blocked["headers"]["X-RateLimit-Remaining"] == "0"
+    assert blocked["headers"]["Cache-Control"] == "no-store"
+
+    items = boto3.client("dynamodb").scan(TableName=state_table).get("Items", [])
+    state_items = [i for i in items if not i["StateKey"]["S"].startswith("rate#")]
+    rate_items = [i for i in items if i["StateKey"]["S"].startswith("rate#")]
+
+    assert len(state_items) == 5
+    assert len(rate_items) == 1
+    assert rate_items[0]["Attempts"]["N"] == "5"
+
+    event["requestContext"]["http"]["sourceIp"] = "203.0.113.11"
+
+    other_ip = handler.lambda_handler(event, {})
+
+    assert other_ip["statusCode"] == 302
 
 
 @mock_aws
