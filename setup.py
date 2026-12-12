@@ -16,16 +16,14 @@ setup(
         "Development Status :: 4 - Beta",
         "License :: OSI Approved :: GNU Affero General Public License v3",
         "Operating System :: POSIX :: Linux",
-        "Programming Language :: Python :: 3.10",
-        "Programming Language :: Python :: 3.11",
-        "Programming Language :: Python :: 3.12",
+        "Programming Language :: Python :: 3.15",
     ],
     keywords="slack slackbot emojirades plusplus game",
     packages=find_packages(),
     install_requires=[
         "requests",
     ],
-    python_requires="~=3.10",  # Minimum supported version
+    python_requires=">=3.15,<3.16",  # Only Python 3.15.x is supported
     extras_require={
         "test": ["boto3", "pytest", "black"],
     },
